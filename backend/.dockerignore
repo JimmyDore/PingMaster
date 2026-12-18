@@ -1,0 +1,38 @@
+# Secrets: .env.prod is mounted at runtime (docker-compose.prod.yml)
+**/.env*
+!**/.env.example
+
+# Databases: data/ is mounted at runtime (docker-compose.prod.yml)
+data/
+**/*.db
+**/*.db-*
+**/*.sqlite*
+
+# Git
+**/.git
+**/.gitignore
+
+# Python caches and virtualenvs
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.cache/
+**/.coverage*
+**/htmlcov/
+**/venv/
+**/.venv/
+
+# Tests
+app/tests/
+pytest.ini
+
+# Not used inside the image
+Dockerfile
+.dockerignore
+docker-compose*.yml
+*.md
+**/.DS_Store
+.idea/
+.vscode/
