@@ -3,55 +3,61 @@ name: Deploy to VPS
 on:
   push:
     branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-
-      - name: Create deployment directory on VPS
-        uses: appleboy/ssh-action@master
+      # Le runner rejoint le tailnet comme nœud éphémère tag:ci, qui n'a accès
+      # qu'au port 22 des serveurs. La clé de deploy@vpsjim porte une commande
+      # forcée : le serveur va chercher lui-même ce SHA, vérifie qu'il est sur
+      # main, copie backend/ dans ~/pingmaster, écrit .env.prod depuis le bundle
+      # (stdin) et relance la stack (vps-infra/vpsjim/deploy-project).
+      - uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            mkdir -p ~/pingmaster
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: 100.72.225.10
 
-      - name: Copy project files
-        uses: appleboy/scp-action@master
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          source: "backend/Dockerfile,backend/docker-compose.prod.yml,backend/requirements.txt,backend/app/**,backend/pyproject.toml,backend/pytest.ini"
-          target: "~/pingmaster"
-          strip_components: 1
+      - name: Deploy on server
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          SENTRY_WEBHOOK_URL_MONITORING: ${{ secrets.SENTRY_WEBHOOK_URL_MONITORING }}
+          JWT_SECRET_KEY: ${{ secrets.JWT_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/deploy_key"; kh="$RUNNER_TEMP/known_hosts"; b="$RUNNER_TEMP/bundle"
+          trap 'rm -f "$key" "$b"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$kh"
+          {
+            echo '--- app.env'
+            echo 'ENVIRONMENT=prod'
+            printf 'SENTRY_WEBHOOK_URL_MONITORING=%s\n' "$SENTRY_WEBHOOK_URL_MONITORING"
+            printf 'JWT_SECRET_KEY=%s\n' "$JWT_SECRET_KEY"
+          } > "$b"
+          ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$kh" \
+            deploy@100.72.225.10 "$GITHUB_SHA" < "$b"
 
-      - name: Create .env.prod file
-        uses: appleboy/ssh-action@master
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd ~/pingmaster
-            cat > .env.prod << EOL
-            ENVIRONMENT=prod
-            SENTRY_WEBHOOK_URL_MONITORING=${{ secrets.SENTRY_WEBHOOK_URL_MONITORING }}
-            JWT_SECRET_KEY=${{ secrets.JWT_SECRET_KEY }}
-            EOL
-
-
-      - name: Deploy to VPS
-        uses: appleboy/ssh-action@master
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd ~/pingmaster
-            docker-compose -f docker-compose.prod.yml down
-            docker-compose -f docker-compose.prod.yml up -d --build
-            docker system prune -f
+  health:
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - name: Health check
+        run: |
+          for i in $(seq 1 12); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' https://pingmaster.jimmydore.fr/health || true)
+            if [ "$code" = "200" ]; then echo "OK on attempt $i"; exit 0; fi
+            echo "Attempt $i: HTTP '$code', retrying in 5s..."
+            sleep 5
+          done
+          exit 1
